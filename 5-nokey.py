@@ -506,6 +506,27 @@ def weekday_tw(d):
 
 # ==================== 畫面 ====================
 qp = st.query_params
+
+# --- 測試用：網址加 ?debug=margin 時，只測試能不能抓到融資資料，不顯示 App ---
+if qp.get("debug") == "margin":
+    st.markdown("### 融資資料連線測試")
+    tests = [
+        ("玩股網 融資維持率", "https://www.wantgoo.com/stock/0000A/margin-trading/historical-lending-balance-long-term",
+         {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36",
+          "Referer": "https://www.wantgoo.com/stock/margin-trading/market-price/taiex", "Accept": "application/json"}),
+        ("證交所 融資融券餘額", f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?date={(datetime.now(TW_TZ) - timedelta(days=1)):%Y%m%d}&selectType=ALL&response=json",
+         {"User-Agent": "Mozilla/5.0"}),
+    ]
+    for name, url, hd in tests:
+        try:
+            r = requests.get(url, headers=hd, timeout=15)
+            body = r.text[:300]
+            ok = r.status_code == 200 and body.lstrip()[:1] in "[{"
+            st.write(f"**{name}**：{'✅ 抓得到' if ok else '❌ 抓不到'}（HTTP {r.status_code}）")
+            st.code(body)
+        except Exception as e:
+            st.write(f"**{name}**：❌ 連線失敗：{e}")
+    st.stop()
 default = qp.get("t", "00631L").upper()
 st.markdown('<div class="masthead"><div class="title">樂活五線譜</div></div>', unsafe_allow_html=True)
 
