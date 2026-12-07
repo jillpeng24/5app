@@ -22,6 +22,9 @@ button,input{font-family:inherit}
 .custom input{border:1px solid var(--rule);border-radius:8px;padding:1px 6px;font-size:14px;color:var(--ink);background:var(--sheet)}
 button:focus-visible,input:focus-visible{outline:3px solid #6C99D6;outline-offset:2px}
 svg{display:block;width:100%;height:auto;touch-action:pan-y}
+/* 手機：長按圖不要跳出「選取文字」或放大鏡，雙擊不要放大 */
+.card,.card *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+.card{touch-action:manipulation}
 .tip{position:absolute;z-index:2;pointer-events:none;background:rgba(255,255,255,.96);border:1px solid #E3DCD1;border-radius:10px;padding:8px 12px;font-size:13.5px;line-height:1.6;box-shadow:0 6px 18px -8px rgba(0,0,0,.25);white-space:nowrap}
 .tip i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:-1px}
 .empty{padding:40px 10px;text-align:center;color:var(--muted)}
@@ -60,6 +63,7 @@ const STAFF=[
 ];
 const LOH=[{key:'ub',name:'上緣',col:'#CC4F90'},{key:'ma',name:'中線（20 週）',col:'#73747C'},{key:'lb',name:'下緣',col:'#2A3BE0'}];
 let PER=String(DATA.period||'0.5'),LOG=!!DATA.log,cur='staff';
+try{const m=/lohasTab=(\w+)/.exec(window.name||'');if(m&&['staff','lohas','wr'].includes(m[1]))cur=m[1];}catch(e){}
 
 // 依期間取出資料區段（跟原本 App 一樣：從今天往回推 N×365 天）
 function windowIdx(){
@@ -168,12 +172,23 @@ function hover(e){
   tip.style.left=(left+12+w>cr.width-8?left-12-w:left+12)+'px';
   tip.style.top=(r.top-cr.top+12)+'px';
 }
-svg.addEventListener('pointermove',hover);
-svg.addEventListener('pointerleave',()=>{tip.hidden=true;const g=svg.querySelector('#hov');if(g)g.innerHTML='';});
+// 手指：一碰就顯示、滑動跟著走；放開後提示留著，點圖外面才關掉。滑鼠：移開就關掉
+const hideTip=()=>{tip.hidden=true;const g=svg.querySelector('#hov');if(g)g.innerHTML='';};
+// 用 requestAnimationFrame 合併重畫，手指滑動時比較順
+let _pend=null;
+const hoverRAF=e=>{const p={clientX:e.clientX,clientY:e.clientY};if(!_pend)requestAnimationFrame(()=>{hover(_pend);_pend=null;});_pend=p;};
+svg.addEventListener('pointerdown',e=>hover(e));
+svg.addEventListener('pointermove',hoverRAF);
+// iPhone 有時不送 pointermove，另外接 touch 事件
+svg.addEventListener('touchstart',e=>{const t=e.touches[0];if(t)hover(t);},{passive:true});
+svg.addEventListener('touchmove',e=>{const t=e.touches[0];if(t)hoverRAF(t);},{passive:true});
+svg.addEventListener('pointerleave',e=>{if(e.pointerType==='mouse')hideTip();});
+document.addEventListener('pointerdown',e=>{if(!svg.contains(e.target))hideTip();});
 
 function press(sel,btn){document.querySelectorAll(sel+' button').forEach(b=>b.setAttribute('aria-pressed',b===btn));}
 document.querySelectorAll('.tabs button').forEach(b=>b.addEventListener('click',()=>{
   cur=b.dataset.v;document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x===b));
+  try{window.name='lohasTab='+cur;}catch(e){}
   document.getElementById('alg').style.display=cur==='staff'?'':'none';draw();}));
 document.querySelectorAll('#per button').forEach(b=>b.addEventListener('click',()=>{
   PER=b.dataset.y;press('#per',b);document.getElementById('custom').classList.toggle('on',PER==='c');draw();}));
@@ -186,6 +201,7 @@ document.getElementById('d0').value=DATA.d0||DATA.dates[Math.max(0,DATA.dates.le
 document.querySelector('.opts').style.display='none';
 document.getElementById('d0').min=document.getElementById('d1').min=DATA.dates[0];
 const pb=document.querySelector(`#per button[data-y="${PER}"]`);if(pb)press('#per',pb);
+document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x.dataset.v===cur));
 draw();
 new ResizeObserver(()=>draw()).observe(card);
 </script>
