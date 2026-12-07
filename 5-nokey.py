@@ -196,13 +196,22 @@ def fetch_tw_snapshot(code):
             "chg": getattr(snap, "change_rate", None)}   # 永豐自己算的漲跌幅（%），比用 Yahoo 前一天收盤算準
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=30, show_spinner=False)
 def fetch_us_latest(sym):
-    h = _clean(yf.Ticker(sym).history(period="1d", auto_adjust=True))
+    """美股盤中：抓今天的 1 分 K（Yahoo 美股報價接近即時），合成今天的開高低收"""
+    h = yf.Ticker(sym).history(period="1d", interval="1m", auto_adjust=True)
+    if h is None or h.empty:
+        return None
+    h = h.dropna(subset=["Close"])
     if h.empty:
         return None
-    r = h.iloc[-1]
-    return {"ts": None, "date": h.index[-1].normalize(), "open": r.Open, "high": r.High, "low": r.Low, "close": r.Close}
+    t = h.index[-1]
+    if t.tzinfo is None:
+        t = t.tz_localize("America/New_York")
+    return {"ts": t.tz_convert("Asia/Taipei").tz_localize(None),
+            "date": t.tz_convert("America/New_York").tz_localize(None).normalize(),
+            "open": float(h["Open"].iloc[0]), "high": float(h["High"].max()),
+            "low": float(h["Low"].min()), "close": float(h["Close"].iloc[-1])}
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -284,6 +293,7 @@ def load(code):
             bar = fetch_us_latest(sym)
             if bar and bar["close"] > 0:
                 df = apply_bar(df, bar)
+                when = bar["ts"]
         except Exception:
             pass
     return df, name or yahoo_name(sym), live, when, sym, live_chg
@@ -536,7 +546,19 @@ chg = live_chg / 100 if live_chg is not None else last / prev - 1
 d = df.index[-1]
 
 # --- 標頭 ---
-if when is not None and when.date() == today and when.hour * 60 + when.minute < 13 * 60 + 30:
+def market_open(code):
+    """現在是不是交易時間：台股 9:00～13:30；美股 美東 9:30～16:00（週一～五）"""
+    if is_tw(code):
+        now = datetime.now(TW_TZ)
+        m = now.hour * 60 + now.minute
+        return now.weekday() < 5 and 9 * 60 <= m < 13 * 60 + 30
+    now = pd.Timestamp.now(tz="America/New_York")
+    m = now.hour * 60 + now.minute
+    return now.weekday() < 5 and 9 * 60 + 30 <= m < 16 * 60
+
+
+is_open = market_open(code)
+if is_open and when is not None:
     when_txt = f"盤中 {when:%H:%M}"
 else:
     when_txt = "收盤"
@@ -753,3 +775,13 @@ if vx is not None:
     rows.append(rule_row("😨 VIX", f"{vx:.1f}", *vp, "之前防守賣出的部分，可以買回" if vx >= 40 else ""))
 st.markdown(f'<ul class="rules num">{"".join(rows)}</ul><div class="foot">僅供參考，請自行判斷。</div>',
             unsafe_allow_html=True)
+
+
+# --- 盤中自動更新：交易時間每 60 秒重新抓報價、重算一次（不用一直按按鈕） ---
+st.session_state["_full_run"] = time.time()
+if is_open and hasattr(st, "fragment"):
+    @st.fragment(run_every=60)
+    def _auto_refresh():
+        if time.time() - st.session_state.get("_full_run", 0) > 50:
+            st.rerun()
+    _auto_refresh()
