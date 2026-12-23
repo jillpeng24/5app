@@ -7,9 +7,11 @@
 """
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from html import escape
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -99,6 +101,8 @@ html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"]{backg
 .verdict .t .z{font-size:18px}
 .verdict p{margin:2px 0 0;color:var(--muted);font-size:16px}
 .verdict p b{font-weight:400}
+.adv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin-top:10px;font-size:16px;line-height:1.5}
+.adv .who{color:var(--muted);white-space:nowrap} .adv .do{color:var(--ink)} .adv .risk{color:var(--muted);font-size:14.5px}
 .cycles{display:flex;gap:6px;margin-top:12px;padding-top:10px;border-top:1px dashed var(--rule);align-items:stretch;flex-wrap:wrap}
 .cycles .h{font-size:13px;color:var(--muted);align-self:center;margin-right:2px;line-height:1.4}
 .cycles a{flex:1;min-width:0;background:var(--paper);border-radius:10px;padding:5px 8px;text-align:center;line-height:1.35;text-decoration:none!important}
@@ -119,8 +123,38 @@ ul.rules .st{align-self:start;white-space:nowrap}
 """, unsafe_allow_html=True)
 
 
+# ==================== 失敗後先等一下再試 ====================
+@st.cache_resource
+def _fail_times():
+    return {}
+
+
+def try_later(key, wait, fn, *args):
+    """執行 fn；失敗就回傳 None，wait 秒內不再重試（失敗結果不會被長時間快取，也不會每次重新整理都卡住）"""
+    fails = _fail_times()
+    if time.time() - fails.get(key, 0) < wait:
+        return None
+    try:
+        out = fn(*args)
+    except Exception as e:
+        print(f"{key} 失敗：{e}")
+        fails[key] = time.time()
+        return None
+    fails.pop(key, None)
+    return out
+
+
 # ==================== 永豐 API（有金鑰才連） ====================
-@st.cache_resource(ttl=43200)
+def _logout(old):
+    """快取到期、換新連線時，把舊連線登出（永豐有連線數上限）"""
+    try:
+        if old is not None:
+            old.logout()
+    except Exception as e:
+        print(f"永豐登出失敗：{e}")
+
+
+@st.cache_resource(ttl=43200, on_release=_logout)
 def init_api():
     if sj is None:
         return None
@@ -142,11 +176,7 @@ def init_api():
     return api
 
 
-try:
-    api = init_api()
-except Exception as e:
-    print(f"永豐登入失敗：{e}")
-    api = None
+api = try_later("永豐登入", 300, init_api)      # 登入失敗：5 分鐘後再試，這段時間用證交所報價
 
 
 # ==================== 資料 ====================
@@ -168,8 +198,8 @@ def _clean(df):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_history(sym, years=11):
-    """Yahoo 歷史日 K（還原除權息）。台股 .TW 抓不到再試 .TWO"""
+def _history(sym, years):
+    """Yahoo 歷史日 K（還原除權息）。台股 .TW 抓不到再試 .TWO；都抓不到就拋例外，才不會把失敗結果快取一小時"""
     start = (datetime.now() - timedelta(days=int(years * 365) + 200)).date()
     end = datetime.now().date() + timedelta(days=1)
     tries = [sym] + ([sym.replace(".TW", ".TWO")] if sym.endswith(".TW") else [])
@@ -180,7 +210,12 @@ def fetch_history(sym, years=11):
             df = pd.DataFrame()
         if not df.empty:
             return df, s
-    return pd.DataFrame(), sym
+    raise LookupError("Yahoo 沒有資料")
+
+
+def fetch_history(sym, years=11):
+    got = try_later(f"歷史資料 {sym}", 30, _history, sym, years)
+    return got if got is not None else (pd.DataFrame(), sym)
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -215,12 +250,13 @@ def fetch_us_latest(sym):
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
+def _yahoo_name(sym):
+    info = yf.Ticker(sym).info
+    return info.get("shortName") or info.get("longName") or sym
+
+
 def yahoo_name(sym):
-    try:
-        info = yf.Ticker(sym).info
-        return info.get("shortName") or info.get("longName") or sym
-    except Exception:
-        return sym
+    return try_later(f"名稱 {sym}", 300, _yahoo_name, sym) or sym
 
 
 def apply_bar(df, bar):
@@ -279,7 +315,7 @@ def load(code):
                 name = name or bar["name"]
         except Exception as e:
             print(f"永豐快照失敗：{e}")
-    elif tw:                                             # 朋友版：證交所即時行情
+    if tw and when is None:                              # 朋友版，或永豐快照失敗：證交所即時行情
         try:
             bar = fetch_mis_quote(clean)
             if bar and bar["close"] > 0:
@@ -288,14 +324,14 @@ def load(code):
                 name = name or bar["name"]
         except Exception as e:
             print(f"證交所即時行情失敗：{e}")
-    else:
+    if not tw:
         try:
             bar = fetch_us_latest(sym)
             if bar and bar["close"] > 0:
                 df = apply_bar(df, bar)
                 when = bar["ts"]
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"美股報價失敗：{e}")
     return df, name or yahoo_name(sym), live, when, sym, live_chg
 
 
@@ -341,6 +377,8 @@ def _twse_month(yyyymm, day_key):
     for r in js.get("data") or []:
         y, m, dd = r[0].split("/")
         out[pd.Timestamp(int(y) + 1911, int(m), int(dd))] = float(r[4].replace(",", ""))
+    if not out and not day_key:               # 過去的月份不可能沒資料：拋例外，不要把空的快取一天
+        raise LookupError(f"證交所 {yyyymm} 沒有回傳資料")
     return out
 
 
@@ -387,7 +425,9 @@ def index_closes(idx, today):
         try:
             tw = twse_taiex(today)
             if len(tw):
-                s = pd.concat([s[s.index < tw.index[0]], tw])
+                # 證交所有資料的月份用證交所，缺的月份保留 Yahoo，200 日線才不會少算
+                has = s.index.to_period("M").isin(tw.index.to_period("M"))
+                s = pd.concat([s[~has], tw]).sort_index()
         except Exception:
             pass
         live = taiex_live()
@@ -398,39 +438,24 @@ def index_closes(idx, today):
     return s if len(s) else None
 
 
-def index_status(idx, today):
-    """大盤指數：收盤、200 日線、最近 5 天內有沒有剛站回、資料日期"""
-    s = index_closes(idx, today)
-    if s is None or len(s) < 210:
-        return None
-    ma = s.rolling(200).mean()
-    above = s > ma
-    return {"close": float(s.iloc[-1]), "ma": float(ma.iloc[-1]), "date": s.index[-1].normalize(),
-            "above": bool(above.iloc[-1]), "reclaimed": bool(above.iloc[-1] and not above.iloc[-6:-1].all())}
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def vix_now():
-    df, _ = fetch_history("^VIX", years=3)
-    return None if df.empty else float(df["Close"].iloc[-1])
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
 def vix_series():
     df, _ = fetch_history("^VIX", years=3)
     return None if df.empty else df["Close"]
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def replay(close, wr, idx_s, vix_s, rule, yrs, tw):
+def replay(close, wr, idx_s, vix_s, rule, yrs, tw, log=False, hold_after=None):
     """
     把規則從大約兩年前開始，一天一天重新跑一遍，記住之前建議過什麼：
     - 防大跌：哪天開始防守（建議賣出）、哪天解除（站回 200 日線或 VIX ≥ 40）
+      因 VIX 解除後，要等大盤先站回 200 日線，之後再跌破才會重新防守（wait），避免每天反覆買賣
     - 循環：哪天在 +2.5 建議賣出、哪天建議買回；防守中先不買回
+    log：循環的位階用對數算（跟畫面上選的算法一致）
+    hold_after：大盤資料只到這一天；之後的日子不判斷防大跌，維持原本的狀態
     """
     dates, n = close.index, len(close)
     out = {"defend": False, "d_start": None, "d_end": None, "d_reason": None,
-           "sold": False, "s_date": None, "b_date": None, "blocked": False}
+           "sold": False, "s_date": None, "b_date": None, "wait": False}
     if n < 60:
         return out
     c, w = close.to_numpy(), wr.to_numpy()
@@ -440,6 +465,8 @@ def replay(close, wr, idx_s, vix_s, rule, yrs, tw):
         ma = idx_s.rolling(200).mean()
         al = lambda x: x.reindex(x.index.union(dates)).ffill().reindex(dates).to_numpy()
         ix, ixma = al(idx_s), al(ma)
+        if hold_after is not None:
+            ixma = np.where(dates > hold_after, np.nan, ixma)
     else:
         ix = ixma = None
     if vix_s is not None:
@@ -454,30 +481,27 @@ def replay(close, wr, idx_s, vix_s, rule, yrs, tw):
         # 防大跌
         if ix is not None and np.isfinite(ixma[t]):
             below = ix[t] < ixma[t]
-            if not out["defend"] and c[t] / hi[t] - 1 <= -rule["dd"] and below:
+            if not below:
+                out["wait"] = False
+            if not out["defend"] and not out["wait"] and c[t] / hi[t] - 1 <= -rule["dd"] and below:
                 out.update(defend=True, d_start=dates[t])
             elif out["defend"] and (not below or vx[t] >= 40):
-                out.update(defend=False, d_end=dates[t], d_reason="vix" if below else "ma")
+                out.update(defend=False, d_end=dates[t], d_reason="vix" if below else "ma", wait=bool(below))
         # 循環
         if rule.get("sell_z") is not None:
             i0 = int(dates.searchsorted(dates[t] - span))
             if t - i0 < 20:
                 continue
-            y = c[i0:t + 1]
+            y = np.log(c[i0:t + 1]) if log else c[i0:t + 1]
             x = np.arange(len(y))
             b, a = np.polyfit(x, y, 1)
             sd = np.std(y - (b * x + a))
             z = (y[-1] - (b * x[-1] + a)) / sd
             buy_ok = (rule["buy_z"] is not None and z <= rule["buy_z"]) or w[t] <= rule["wr"]
             if not out["sold"] and z >= rule["sell_z"]:
-                out.update(sold=True, s_date=dates[t], blocked=False)
-            elif out["sold"] and buy_ok:
-                if out["defend"]:
-                    out["blocked"] = True          # 防守中：先不買回
-                else:
-                    out.update(sold=False, b_date=dates[t], blocked=False)
-            elif out["sold"]:
-                out["blocked"] = False
+                out.update(sold=True, s_date=dates[t])
+            elif out["sold"] and buy_ok and not out["defend"]:      # 防守中：先不買回
+                out.update(sold=False, b_date=dates[t])
     return out
 
 
@@ -504,6 +528,66 @@ def weekday_tw(d):
     return "一二三四五六日"[d.weekday()]
 
 
+def first_buy(rule, H, in_sell, unknown):
+    """還沒買過的人：只說有沒有警訊，不是買進訊號"""
+    if H["defend"] or H["wait"]:          # wait：VIX 破 40 已解除防守，但大盤還在 200 日線下，不當成新買點
+        return f"先不要買，等大盤轉強（{rule['idx_name']}站回 200 日線）"
+    if in_sell:
+        return "先不要買，等漲勢降溫"
+    if unknown:
+        return "現在無法判斷，先等等"
+    return "目前沒有警訊，要不要買請自己決定"
+
+
+def advice(rule, H, last_day, dd_now, in_sell, in_buy, recent_end=False, no_ix=False, stale_to=None, custom=False):
+    """
+    把「防大跌」和「循環」合成一個結論，再依持有狀況說明。兩者同時有建議時，以防大跌為主。
+    只決定文字，買賣條件在 replay() 和 RULES。
+    回傳 (結論, 顏色, 原因, 手上還有, 已經賣掉)
+    """
+    md = lambda t: f"{t.month}/{t.day}"
+    recent = lambda t: t is not None and (last_day - t).days <= 31
+    nm = rule["idx_name"]
+    sold = H["sold"] and not custom                    # 自訂期間：循環不推歷史
+    notes = []
+    if no_ix:
+        notes.append(f"{nm}資料暫時抓不到，今天無法判斷大盤是否轉弱。")
+    elif stale_to is not None:
+        notes.append(f"{nm}資料只到 {md(stale_to)}，買賣前請先確認。")
+    why = lambda t: "".join([t] + notes)
+
+    if H["defend"]:
+        new = H["d_start"] == last_day
+        act = rule["defend"] + ("，留一半" if rule["defend"] == "賣一半" else "")
+        return ("防守中", "hi", why(f"{'今天' if new else md(H['d_start']) + ' '}開始。大盤轉弱，這檔比近一年高點低 {abs(dd_now):.1%}。"),
+                f"可以先{act}" if new else f"{md(H['d_start'])} 已建議先{act}",
+                f"先不要買回，等大盤轉強（{nm}站回 200 日線），或 VIX 升到 40")
+
+    if in_sell:
+        done = sold and H["s_date"] is not None and H["s_date"] < last_day
+        return ("賣點", "hi", why("漲得比平常多很多。"),
+                (f"{md(H['s_date'])} 已建議{rule['sell']}" if done else f"可以{rule['sell']}") + "，剩下的繼續抱著",
+                "先不要買回，等價格跌下來")
+
+    if recent_end:
+        end = f"大盤轉強（{nm}站回 200 日線）" if H["d_reason"] == "ma" else "市場極度恐慌（VIX 升破 40）"
+        wait_cycle = sold and not in_buy
+        return ("可以買回", "lo", why(f"{md(H['d_end'])} {end}，防守結束。"), "繼續抱著",
+                f"防守時賣掉的，可以買回；{md(H['s_date'])} 漲多時賣掉的，再等等" if wait_cycle else "可以買回")
+
+    if in_buy and no_ix:
+        return "持有", "", why("最近跌得比較多。"), "繼續抱著", "先不要買回，等大盤資料恢復再看"
+    if in_buy and (custom or H["b_date"] == last_day):
+        return "可以買回", "lo", why("最近跌得比較多。"), "繼續抱著", "可以買回"
+
+    low = "最近跌得比較多。" if in_buy else ""
+    if sold:
+        return ("持有", "", why(low), f"{md(H['s_date'])} 已建議{rule['sell']}，剩下的繼續抱著", "再等等，還沒到買回的時機")
+    back = [t for t in ((None if custom else H["b_date"]), H["d_end"]) if recent(t)]
+    return ("持有", "", why(low), "繼續抱著",
+            f"{md(max(back))} 已建議買回" if back else "最近沒有建議賣出，所以也沒有買回建議")
+
+
 # ==================== 畫面 ====================
 qp = st.query_params
 default = qp.get("t", "00631L").upper()
@@ -527,15 +611,21 @@ with c1:
 with c2:
     st.text_input("其他代號", placeholder="🔍 其他代號", label_visibility="collapsed", key="typed", on_change=_on_type)
 code = st.session_state.typed.strip().upper() or st.session_state.pick or "00631L"
+_base = re.sub(r"\.TWO?$", "", code)
+if _base in WATCH:                       # 輸入 00631L.TW 也要套用常用清單的規則
+    code = _base
 if qp.get("t", "").upper() != code:
     st.query_params["t"] = code
 
 with st.spinner("讀取資料中…"):
     got = load(code)
 if got is None:
-    st.error(f"找不到「{escape(code)}」的資料，請確認代號。")
+    st.error(f"抓不到「{escape(code)}」的資料：代號可能有誤，或是 Yahoo 暫時連不上，請稍後再試。")
     st.stop()
 df, name, live, when, sym, live_chg = got
+if len(df) < 2:
+    st.info(f"「{escape(code)}」剛上市，資料還不到兩天，暫時無法計算。")
+    st.stop()
 today = datetime.now(TW_TZ).date()
 
 close = df["Close"]
@@ -546,19 +636,19 @@ chg = live_chg / 100 if live_chg is not None else last / prev - 1
 d = df.index[-1]
 
 # --- 標頭 ---
-def market_open(code):
-    """現在是不是交易時間：台股 9:00～13:30；美股 美東 9:30～16:00（週一～五）"""
-    if is_tw(code):
-        now = datetime.now(TW_TZ)
-        m = now.hour * 60 + now.minute
-        return now.weekday() < 5 and 9 * 60 <= m < 13 * 60 + 30
-    now = pd.Timestamp.now(tz="America/New_York")
+def market_now(code):
+    """(當地現在時間, 是不是交易時段)：台股 9:00～13:30；美股 美東 9:30～16:00（週一～五，還沒排除假日）"""
+    tw = is_tw(code)
+    now = pd.Timestamp.now(tz=TW_TZ if tw else "America/New_York")
     m = now.hour * 60 + now.minute
-    return now.weekday() < 5 and 9 * 60 + 30 <= m < 16 * 60
+    lo, hi = (540, 810) if tw else (570, 960)
+    return now, now.weekday() < 5 and lo <= m < hi
 
 
-is_open = market_open(code)
-if is_open and when is not None:
+now_local, is_open = market_now(code)
+if is_open and when is None:
+    when_txt = "<br>報價暫時抓不到"
+elif is_open and d.date() == now_local.date():      # 報價日期是今天才算盤中（國定假日會停在前一個交易日）
     when_txt = f"盤中 {when:%H:%M}"
 else:
     when_txt = "收盤"
@@ -574,24 +664,39 @@ st.markdown(f"""
 PERIODS = {"0.5 年": 0.5, "1 年": 1, "3.5 年": 3.5, "10 年": 10, "自訂": None}
 if "per" not in st.session_state:
     st.session_state.per = next((k for k, v in PERIODS.items() if v is not None and str(v) == qp.get("p")), "0.5 年")
-    st.session_state.alg = "一般"
+    st.session_state.alg = "對數" if qp.get("a") == "log" else "一般"
 if not st.session_state.get("per"):
     st.session_state.per = "0.5 年"
 if not st.session_state.get("alg"):
     st.session_state.alg = "一般"
 yrs = PERIODS[st.session_state.per]
 is_log = st.session_state.alg == "對數"
+if is_log and qp.get("a") != "log":      # 記在網址，點「其他週期」重新載入後才不會跳回一般
+    st.query_params["a"] = "log"
+elif not is_log and "a" in qp:
+    del st.query_params["a"]
 # 自訂期間：起日、迄日分成兩個日期框，各點一次就好（不用在同一個月曆點兩次）
 D_MIN, D_MAX = df.index[0].date(), d.date()
 if "d0" not in st.session_state:
     st.session_state.d0 = max((d - pd.DateOffset(years=1)).date(), D_MIN)
     st.session_state.d1 = D_MAX
+elif st.session_state.d0 and st.session_state.d1:
+    # 換標的或換日：迄日原本選在最新一天就跟著最新；超出這檔資料範圍的日期拉回範圍內，不然日期框會當掉
+    if st.session_state.d1 == st.session_state.get("_d_max"):
+        st.session_state.d1 = D_MAX
+    st.session_state.d0 = min(max(st.session_state.d0, D_MIN), D_MAX)
+    st.session_state.d1 = min(max(st.session_state.d1, D_MIN), D_MAX)
+st.session_state["_d_max"] = D_MAX
 _s, _e = st.session_state.d0, st.session_state.d1
 if not _s or not _e or _e <= _s:
     _s, _e = max((d - pd.DateOffset(years=1)).date(), D_MIN), D_MAX
 rng = (_s, _e)
 z_now = zscore(close, yrs, today, log=is_log) if yrs else zscore(close, start=rng[0], end=rng[1], log=is_log)
 per_label = f"{yrs:g} 年" if yrs else f"{rng[0]:%Y/%m/%d}～{rng[1]:%Y/%m/%d} "
+past_end = yrs is None and rng[1] < D_MAX      # 自訂的迄日不是最新一天：只看當時位階，不給今天的建議
+covers = lambda y: df.index[0] <= pd.Timestamp(today) - pd.Timedelta(days=int(y * 365) - 14)      # 上市夠不夠久
+if yrs and not covers(yrs):
+    per_label += f"（資料只有 {(d - df.index[0]).days / 365:.1f} 年）"
 
 rule = RULES.get(code)
 w_now = float(wr.iloc[-1])
@@ -606,82 +711,59 @@ if ix_s is not None and len(ix_s) >= 210:
     ix = {"close": float(ix_s.iloc[-1]), "ma": float(_ma.iloc[-1]), "date": ix_s.index[-1].normalize(),
           "above": bool(ix_s.iloc[-1] > _ma.iloc[-1])}
 stale = ix is not None and is_tw(code) and ix["date"] < last_day      # 大盤資料比股價舊 → 先不判斷
-H = replay(close, wr, ix_s if not stale else None, vix_series(), rule, yrs or 0.5, is_tw(code)) if rule else None
+vix_s = vix_series()
+H = replay(close, wr, ix_s if ix else None, vix_s, rule, yrs or 0.5, is_tw(code), is_log,
+           ix["date"] if stale else None) if rule else None
+no_ix = bool(rule and rule.get("dd") and ix is None)      # 該看大盤卻抓不到：不知道是不是防守中
 Hc = H if yrs else None          # 自訂期間：循環不推歷史（防大跌照樣推）
 
-cyc_pill, cyc_sub = None, ""
-if z_now is None:
-    v_title, v_z, v_sub = "資料不足", "", ""
-else:
-    v_z = f'<span class="z num {zcls(z_now)}">{sgn(z_now)}</span>'
-    if rule and rule.get("sell_z") is not None:
-        in_sell = z_now >= rule["sell_z"]
-        in_buy = (rule["buy_z"] is not None and z_now <= rule["buy_z"]) or w_now <= rule["wr"]
-        sold = Hc and Hc["sold"]
-        if in_sell:
-            v_title, cyc_pill = "賣點", ("賣點", "sell")
-            if sold and Hc["s_date"] is not None and Hc["s_date"] < last_day:
-                v_sub = f'{md(Hc["s_date"])} 已建議{rule["sell"]}，剩下的繼續抱著。'
-            else:
-                v_sub = f'<b class="hi">可以{rule["sell"]}</b>，剩下的繼續抱著。'
-            cyc_sub = v_sub
-        elif in_buy:
-            v_title, cyc_pill = "買回區", ("買回區", "buy")
-            if Hc is None:
-                v_sub = '先前賣出的部分，<b class="lo">可以買回</b>；沒賣的，繼續抱著。'
-            elif sold and Hc["defend"]:
-                v_sub = '先前賣出的部分，大盤防守中，<b class="lo">建議先不買回</b>，請自行斟酌。'
-            elif Hc["b_date"] is not None and Hc["b_date"] == last_day:
-                v_sub = '先前賣出的部分，<b class="lo">可以買回</b>；沒賣的，繼續抱著。'
-            elif Hc["b_date"] is not None and (last_day - Hc["b_date"]).days <= 31:
-                v_sub = f'{md(Hc["b_date"])} 已建議買回，繼續抱著。'
-            else:
-                v_sub = "最近沒有賣出，不用買回，繼續抱著。"
-            cyc_sub = v_sub
-        else:
-            v_title, cyc_pill = "持有", ("持有", "idle")
-            if sold:
-                v_sub = f'{md(Hc["s_date"])} 已{rule["sell"]}，還沒到買回點，剩下的繼續抱著。'
-            else:
-                v_sub = "繼續抱著。"
-            cyc_sub = v_sub if sold else ""
-    else:
-        v_title, v_sub = "位階", ""
-
-# 接近 +2 的低調提醒（只提醒，不改變建議）：到 +1.8 以上、還沒到賣點
-WARN = "接近 +2，漲多了，留意。"
-_sell_z = rule["sell_z"] if rule and rule.get("sell_z") is not None else 2.5
-if z_now is not None and 1.8 <= z_now < _sell_z:
-    if cyc_pill and cyc_pill[0] == "持有":
-        v_sub = (v_sub.rstrip("。") + "；" if v_sub and v_sub != "繼續抱著。" else "繼續抱著；") + WARN
-        cyc_sub = (cyc_sub.rstrip("。") + "；" if cyc_sub else "") + WARN
-    elif not cyc_pill:
-        v_sub = WARN
-
-# 最上面的建議要把防大跌一起考慮：防守剛解除（5 個交易日內）就提醒買回防守賣出的部分
+# 防守剛解除（5 個交易日內）就提醒買回
 recent_end = bool(H and not H["defend"] and H["d_end"] is not None and len(close.loc[H["d_end"]:]) <= 5 and not stale)
-# 防守中或剛解除時，多一行防大跌的建議；循環那行前面標「循環：」，兩個分開講
-def_line = ""
-if H and H["defend"] and not stale and rule.get("dd"):
-    def_line = (f'防大跌：{md(H["d_start"])} 起防守中（已建議{rule["defend"]}），'
-                f'等{rule["idx_name"]}站回 200 日線再買回。')
-elif recent_end:
-    why = f'{rule["idx_name"]}站回 200 日線' if H["d_reason"] == "ma" else "VIX 破 40"
-    def_line = f'防大跌：{md(H["d_end"])} {why}，先前防守賣出的部分，<b class="lo">可以買回</b>。'
-if def_line and v_sub:
-    v_sub = f"循環：{v_sub}</p><p>{def_line}"
-elif def_line:
-    v_sub = def_line
+WARN = "最近漲多了，接近 +2，先留意。"          # 低調提醒，不改變建議
+has_rule = bool(rule and rule.get("sell_z") is not None)
+warn = z_now is not None and not past_end and 1.8 <= z_now < (rule["sell_z"] if has_rule else 2.5)
+cyc_pill, cyc_sub, adv, v_cls = None, "", None, ""
+v_z = f'<span class="z num {zcls(z_now)}">{sgn(z_now)}</span>' if z_now is not None else ""
+if z_now is None:
+    v_title, v_sub = "資料不足", ""
+elif past_end:
+    v_title, v_sub = "當時位階", f"這是 {rng[1]:%Y/%m/%d} 當時的位階，不是今天的建議。"
+elif not has_rule:
+    v_title, v_sub = "位階", (WARN if warn else "") + "這檔沒有設定買賣規則，只顯示目前位階。"
+else:
+    in_sell = z_now >= rule["sell_z"]
+    in_buy = not in_sell and ((rule["buy_z"] is not None and z_now <= rule["buy_z"]) or w_now <= rule["wr"])
+    v_title, v_cls, v_sub, *adv = advice(rule, H, last_day, last / float(close.iloc[-252:].max()) - 1, in_sell, in_buy,
+                                         recent_end, no_ix, ix["date"] if stale else None, Hc is None)
+    v_z = ""                                             # 位階數字放在下方「循環」那一行
+    if warn and not H["defend"]:
+        v_sub = WARN + v_sub
+    cyc_pill = ("賣點", "sell") if in_sell else ("買回區", "buy") if in_buy else ("中間", "idle")
+    if in_sell:
+        cyc_sub = f"到 +{rule['sell_z']:g} 以上，漲得比平常多很多"
+    elif in_buy:
+        cyc_sub = "跌得比較多" + ("；但大盤防守中，先不買回" if H["defend"] else "")
+    elif Hc and Hc["sold"]:
+        cyc_sub = f"{md(Hc['s_date'])} 已建議{rule['sell']}，還沒到買回點"
+if adv:
+    drop = float((close / close.cummax() - 1).min())           # 這檔資料範圍內，從高點跌最深的一次
+    span = (d - df.index[0]).days // 365
+    risk = f"{f'近 {span} 年' if span else '上市以來'}曾從高點跌 {abs(drop):.0%}"
+    buy_txt = f'{first_buy(rule, H, in_sell, no_ix or stale)}<br><span class="risk">{risk}</span>'
+adv_html = "" if not adv else '<div class="adv">' + "".join(
+    f'<span class="who">{k}</span><span class="do">{v}</span>' for k, v in
+    (("手上還有", adv[0]), ("已經賣掉", adv[1]), ("還沒買過", buy_txt))) + "</div>"
 
-others = {y: zscore(close, y, today, log=is_log) for y in (0.5, 1, 3.5, 10) if y != yrs}
+others = {y: zscore(close, y, today, log=is_log) for y in (0.5, 1, 3.5, 10) if y != yrs and covers(y)}
 cyc_html = "".join(
-    f'<a href="?t={code}&p={y:g}" target="_self"><small>{y:g} 年</small><span class="{zcls(o)}">{sgn(o)} SD</span></a>'
+    f'<a href="?t={quote(code)}&p={y:g}{"&a=log" if is_log else ""}" target="_self"><small>{y:g} 年</small><span class="{zcls(o)}">{sgn(o)} SD</span></a>'
     for y, o in others.items() if o is not None)
 st.markdown(f"""
 <section class="verdict">
-  <p class="lab">{per_label}{"循環" if rule and rule.get("sell_z") else "五線譜"}</p>
-  <p class="t">{v_title}{v_z}</p>
+  <p class="lab">{f"目前建議（{per_label.strip()}循環）" if adv else per_label + "五線譜"}</p>
+  <p class="t"><span class="{v_cls}">{v_title}</span>{v_z}</p>
   {f'<p>{v_sub}</p>' if v_sub else ''}
+  {adv_html}
   {f'<div class="cycles num"><span class="h">其他週期<br>（參考）</span>{cyc_html}</div>' if cyc_html else ''}
 </section>""", unsafe_allow_html=True)
 
@@ -724,7 +806,7 @@ else:
 # --- 規則清單 ---
 rows = []
 if z_now is not None and rule and cyc_pill:
-    sub = cyc_sub.replace("<b", "<span").replace("</b>", "</span>").rstrip("。")
+    sub = cyc_sub
     rows.append(rule_row("🔁 循環", f'目前 <span class="{zcls(z_now)}">{sgn(z_now)} SD</span>', cyc_pill[0], cyc_pill[1], sub))
 if np.isfinite(w_now):
     wp = ("超賣", "buy") if w_now <= -80 else ("超買", "sell") if w_now >= -20 else ("中間", "idle")
@@ -743,9 +825,14 @@ if np.isfinite(ub):
                              f"回到中線 {p2(ma)} 之前，都還算相對低檔<br>{edges}"))
     else:
         rows.append(rule_row("🌈 樂活", "在通道內", "通道內", "idle", f"已回到中線 {p2(ma)} 之上<br>{edges}"))
+if no_ix:
+    rows.append(rule_row("🛡 防大跌", f"{rule['idx_name']}資料暫時抓不到", "無法判斷", "idle", "先不判斷，稍後會再試"))
 if rule and rule.get("idx") and ix:
     nm = rule["idx_name"]
-    if stale:
+    if stale and H["defend"]:
+        rows.append(rule_row("🛡 防大跌", f"{nm}資料到 {md(ix['date'])}", "防守中", "sell",
+                             f"{md(H['d_start'])} 起防守中（已建議{rule['defend']}），{nm}還沒更新到 {md(last_day)}，先維持防守"))
+    elif stale:
         rows.append(rule_row("🛡 防大跌", f"{nm}資料到 {md(ix['date'])}", "資料更新中", "idle",
                              f"{nm}還沒更新到 {md(last_day)}，先不判斷"))
     else:
@@ -762,17 +849,20 @@ if rule and rule.get("idx") and ix:
         elif recent_end:
             why = f"{nm}站回 200 日線" if H["d_reason"] == "ma" else "VIX 破 40"
             rows.append(rule_row("🛡 防大跌", v, "可買回", "buy",
-                                 f"{md(H['d_end'])} {why}，之前防守賣出的，可以買回"))
+                                 f"{md(H['d_end'])} {why}，防守時賣掉的，可以買回"))
+        elif H and H["wait"]:
+            rows.append(rule_row("🛡 防大跌", v, "不動作", "idle",
+                                 f"{md(H['d_end'])} VIX 破 40 已建議買回，繼續抱著；等{nm}站回 200 日線後，再跌破才會重新防守"))
         elif not ix["above"]:
             rows.append(rule_row("🛡 防大跌", v, "不動作", "idle",
                                  f"{nm}已跌破 200 日線，但離高點還沒跌 {rule['dd']:.0%}，繼續抱著" if rule.get("dd")
                                  else f"{nm}在 200 日線之下"))
         else:
             rows.append(rule_row("🛡 防大跌", v, "不動作", "idle", f"{nm}還在 200 日線之上，繼續抱著"))
-vx = vix_now()
+vx = None if vix_s is None else float(vix_s.iloc[-1])
 if vx is not None:
     vp = ("極度恐慌", "buy") if vx >= 40 else ("恐慌", "idle") if vx >= 30 else ("偏緊張", "idle") if vx >= 20 else ("平靜", "idle")
-    rows.append(rule_row("😨 VIX", f"{vx:.1f}", *vp, "之前防守賣出的部分，可以買回" if vx >= 40 else ""))
+    rows.append(rule_row("😨 VIX", f"{vx:.1f}", *vp, "防守時賣掉的，可以買回" if vx >= 40 and rule and rule.get("dd") else ""))
 st.markdown(f'<ul class="rules num">{"".join(rows)}</ul><div class="foot">僅供參考，請自行判斷。</div>',
             unsafe_allow_html=True)
 
