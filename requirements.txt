@@ -1,8 +1,10 @@
 # 版本已鎖定（2026-12-23 用這些版本跑過 tests/）；要升級時先改這裡、跑過測試再部署
+# 適用 Python 3.11～3.14；numpy 新版不支援 3.11，所以分開指定
 streamlit==1.69.0
 yfinance==1.9.0
 pandas==3.1.2
-numpy==2.5.5
+numpy==2.4.6; python_version < "3.12"
+numpy==2.5.5; python_version >= "3.12"
 requests==2.34.2
 python-dotenv==1.2.4
 shioaji==1.8.1
