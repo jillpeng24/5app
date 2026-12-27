@@ -1,8 +1,9 @@
 """
 樂活五線譜 v2
 - 常用清單 6 檔＋搜尋其他代號
-- 只對 ETF 給建議：3.5 年、1 年、0.5 年五線譜各看各的（左側交易：越便宜越可以買）
-- 個股、反向與期貨型 ETF 只顯示位階；威廉、樂活通道、VIX 只供參考
+- 只對 ETF 給建議（左側交易：越便宜越可以買）：打開先看 0.5 年，按 1 年、3.5 年才換成那個期間
+- VIX 30 以上（市場恐慌）時，股票型 ETF 會加上買進建議
+- 個股、反向與期貨型 ETF 只顯示位階；威廉、樂活通道只供參考
 - 有永豐金鑰（Secrets 或 config/.env）→ 台股用永豐即時報價；沒有 → 用 Yahoo（延遲報價）
   同一份程式部署兩次：自己的網址放金鑰，朋友的網址不放
 """
@@ -43,8 +44,9 @@ WATCH = {
     "QLD": "ProShares 那斯達克 2 倍",
     "TQQQ": "ProShares 那斯達克 3 倍",
 }
-ADVICE_YEARS = {3.5: "看長期", 1: "", 0.5: "看短期"}      # 給建議的期間，各自獨立
+ADVICE_YEARS = (0.5, 1, 3.5)                             # 給建議的期間；10 年和自訂只供參考
 BUY_Z, CHEAP_Z, SELL_Z = -1.0, -2.0, 2.5                 # 偏便宜、很便宜、偏貴（單位：標準差）
+FEAR, PANIC = 30, 40                                     # VIX：恐慌、極度恐慌
 # 歷史最大跌幅（還原除權息）：App 只抓約 11 年資料，看不到 2000、2008 年，所以寫在這裡
 WORST = {"0050": (0.56, 2008), "0056": (0.54, 2008), "QQQ": (0.83, 2002), "SPY": (0.55, 2009), "QLD": (0.83, 2009)}
 
@@ -92,13 +94,16 @@ html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"]{backg
 .up{color:var(--up)} .down{color:var(--down)}
 .verdict{margin:14px 0 16px;padding:14px 18px;background:var(--sheet);border-radius:14px}
 .verdict .lab{font-size:13.5px;color:var(--muted);margin:0}
+.verdict .t{display:flex;align-items:baseline;gap:10px;font-size:26px;margin:0;color:var(--ink)}
+.verdict .t .z{font-size:18px}
 .verdict p{margin:2px 0 0;color:var(--muted);font-size:16px}
 .verdict p b{font-weight:400}
-.adv{display:grid;grid-template-columns:auto auto 1fr;gap:0 16px;margin-top:6px;font-size:17px;line-height:1.4}
-.adv a,.adv .row{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:baseline;padding:9px 8px;margin:0 -8px;border-radius:10px;color:var(--ink)!important;text-decoration:none!important}
-.adv .on{background:var(--paper)} .adv .y{white-space:nowrap} .adv .y small{color:var(--muted);font-size:13px;margin-left:6px}
-.adv .n{text-align:right} .adv .ref{color:var(--muted)}
-.verdict .risk{font-size:14.5px;line-height:1.6;margin-top:8px;padding-top:10px;border-top:1px dashed var(--rule)}
+.cycles{display:flex;gap:6px;margin-top:12px;padding-top:10px;border-top:1px dashed var(--rule);align-items:stretch;flex-wrap:wrap}
+.cycles .h{font-size:13px;color:var(--muted);align-self:center;margin-right:2px;line-height:1.4}
+.cycles a{flex:1;min-width:0;background:var(--paper);border-radius:10px;padding:5px 8px;text-align:center;line-height:1.35;text-decoration:none!important}
+.cycles a small{display:block;font-size:12.5px;color:var(--muted)}
+.cycles a span{font-size:15px;white-space:nowrap}
+@media (max-width:640px){.cycles .h{flex-basis:100%;margin:0 0 2px}.cycles .h br{display:none}}  /* 手機：標題一行、三格同一排 */
 .hi{color:var(--sell)!important} .lo{color:var(--buy)!important} .mid{color:var(--muted)!important}
 ul.rules{list-style:none;margin:-8px 0 0;padding:0}
 ul.rules li{display:grid;grid-template-columns:5em 1fr auto;gap:0 12px;padding:12px 4px;border-bottom:1px solid var(--rule);margin:0}
@@ -374,6 +379,16 @@ def zscore(close, years=None, today=None, start=None, end=None, log=False):
     return float((y[-1] - (b * x[-1] + a)) / sd)
 
 
+def follows_vix(code):
+    """VIX 看的是股市：債券、商品、貨幣型 ETF 不套用"""
+    c = re.sub(r"\.TWO?$", "", code.upper())
+    if c in WATCH:
+        return True
+    if is_tw(code):
+        return c[-1] not in "BD"                         # 字尾 B 債券、D 主動式債券
+    return not re.search(r"Bond|Government|Treasury|Muni|Commodit|Digital|Currency|Money|Preferred", yahoo_info(code)["category"])
+
+
 def vix_series():
     df, _ = fetch_history("^VIX", years=3)
     return None if df.empty else df["Close"]
@@ -402,17 +417,18 @@ def weekday_tw(d):
     return "一二三四五六日"[d.weekday()]
 
 
-def advice(z, above=False):
-    """ETF 在某個期間的建議：(文字, 顏色)。above：股價在樂活通道上緣之上"""
+def advice(z, above=False, vix=None):
+    """
+    ETF 在某個期間的建議：(標題, 一句話, 循環那行的標籤)
+    above：股價在樂活通道上緣之上，只影響賣；vix：只在恐慌時影響買
+    """
     if z >= SELL_Z:
-        return ("偏貴，但還在漲，先不急著賣", "hi") if above else ("偏貴，可以賣一部分", "hi")
-    if z <= CHEAP_Z:
-        return "很便宜，可以買", "lo"
+        return "賣點", ("偏貴，但還在漲，先不急著賣。" if above else '偏貴，<b class="hi">可以賣一部分</b>，剩下的繼續抱著。'), ("賣點", "sell")
     if z <= BUY_Z:
-        return "偏便宜，可以買", "lo"
-    if z >= 1.8:
-        return "續抱，最近漲多了，先留意", ""
-    return "續抱，不急著買賣", ""
+        return "買點", f'{"很" if z <= CHEAP_Z else "偏"}便宜，<b class="lo">可以買</b>。', ("買點", "buy")
+    if vix is not None and vix >= FEAR:
+        return "買點", ('市場極度恐慌，<b class="lo">可以買</b>。' if vix >= PANIC else '市場恐慌，<b class="lo">可以買一點</b>。'), ("持有", "idle")
+    return "持有", "繼續抱著" + ("；接近 +2，漲多了，留意。" if z >= 1.8 else "。"), ("持有", "idle")
 
 
 # ==================== 畫面 ====================
@@ -487,7 +503,7 @@ st.markdown(f"""
   <div class="num"><span class="price">{p2(last)}</span><span class="chg {'up' if chg >= 0 else 'down'}">{'+' if chg >= 0 else '−'}{abs(chg):.2%}</span></div>
 </section>""", unsafe_allow_html=True)
 
-# --- 期間與算法（圖跟著它；建議固定列出 3.5 年、1 年、0.5 年） ---
+# --- 期間與算法（最上面的建議、圖、規則清單都跟著它） ---
 PERIODS = {"0.5 年": 0.5, "1 年": 1, "3.5 年": 3.5, "10 年": 10, "自訂": None}
 if "per" not in st.session_state:
     st.session_state.per = next((k for k, v in PERIODS.items() if v is not None and str(v) == qp.get("p")), "0.5 年")
@@ -498,7 +514,7 @@ if not st.session_state.get("alg"):
     st.session_state.alg = "一般"
 yrs = PERIODS[st.session_state.per]
 is_log = st.session_state.alg == "對數"
-if is_log and qp.get("a") != "log":      # 記在網址，點各期間重新載入後才不會跳回一般
+if is_log and qp.get("a") != "log":      # 記在網址，點「其他週期」重新載入後才不會跳回一般
     st.query_params["a"] = "log"
 elif not is_log and "a" in qp:
     del st.query_params["a"]
@@ -525,26 +541,28 @@ w_now = float(wr.iloc[-1])
 ma, ub, lb = (float(lh[c].iloc[-1]) for c in ("MA", "UB", "LB"))
 kd = kind(code)
 
-# --- 建議：3.5 年、1 年、0.5 年各自判斷；10 年只供參考 ---
-lines = []
-for y in (*ADVICE_YEARS, 10):
-    if not covers(y):
-        if y in ADVICE_YEARS:
-            lines.append(f'<div class="row ref"><span class="y">{y:g} 年</span><span></span><span>上市還不夠久</span></div>')
-        continue
-    z = zscore(close, y, today, log=is_log)
-    if z is None or not np.isfinite(z):
-        continue
-    note = ADVICE_YEARS.get(y, "")
-    txt, cls = advice(z, last > ub) if kd == "etf" and y in ADVICE_YEARS else ("只供參考" if kd == "etf" else "", "ref")
-    lines.append(
-        f'<a class="{"on" if y == yrs else ""}" href="?t={quote(code)}&p={y:g}{"&a=log" if is_log else ""}" target="_self">'
-        f'<span class="y">{y:g} 年{f"<small>{note}</small>" if note and kd == "etf" else ""}</span>'
-        f'<span class="n num {zcls(z)}">{sgn(z)}</span><span class="{cls}">{txt}</span></a>')
-z_now = None if yrs else zscore(close, start=rng[0], end=rng[1], log=is_log)
-if z_now is not None and np.isfinite(z_now):
-    lines.append(f'<div class="row on"><span class="y">自訂</span><span class="n num {zcls(z_now)}">{sgn(z_now)}</span>'
-                 f'<span class="ref">{"這是迄日當時的位階，不是今天的" if past_end else "只供參考"}</span></div>')
+# --- 建議：跟著選的期間（打開先看 0.5 年） ---
+z_now = zscore(close, yrs, today, log=is_log) if yrs else zscore(close, start=rng[0], end=rng[1], log=is_log)
+if z_now is not None and (not np.isfinite(z_now) or (yrs and not covers(yrs))):      # 上市不夠久
+    z_now = None
+vix_s = vix_series()
+vx = None if vix_s is None else float(vix_s.iloc[-1])
+fear = vx if kd == "etf" and vx is not None and vx >= FEAR and follows_vix(code) else None
+has_adv = kd == "etf" and yrs in ADVICE_YEARS
+v_z, subs, cyc_pill = "", [], None
+if z_now is None:
+    v_title = "資料不足"
+else:
+    v_z = f'<span class="z num {zcls(z_now)}">{sgn(z_now)}</span>'
+    if has_adv:
+        v_title, cyc_sub, cyc_pill = advice(z_now, last > ub, fear)
+        subs.append(cyc_sub)
+        if fear and z_now < SELL_Z:
+            subs.append(f"VIX {fear:.1f}：過去這種時候買進，一年後多半是賺的；但 2008 年那次，之後美股又跌了四成。")
+    else:
+        v_title = "當時位階" if past_end else "位階"
+        if kd == "etf":
+            subs.append("這個期間只供參考。")
 
 dd_now = last / float(close.iloc[-252:].max()) - 1
 drop, span = abs(float((close / close.cummax() - 1).min())), (d - df.index[0]).days // 365
@@ -552,18 +570,24 @@ when_drop = f"近 {span} 年" if span else "上市以來"
 big = WORST.get(re.sub(r"\.TWO?$", "", code))
 if big and big[0] > drop:
     drop, when_drop = big[0], f"{big[1]} 年"
-risk = ("現在就是近一年最高點" if dd_now >= 0 else f"現在比近一年高點低 {abs(dd_now):.1%}") + f"；{when_drop}曾從高點跌 {drop:.0%}。"
-NOTE = {
-    "etf": "「便宜」是和那段期間的走勢相比，不代表不會再跌，資金不要一次用完。",
-    "stock": "個股跌深不一定會漲回來，所以只顯示位階，不給買賣建議。",
-    "special": "反向、期貨型 ETF 不適合長期持有，所以只顯示位階，不給買賣建議。",
-    "unknown": "暫時查不到這檔是不是 ETF，先只顯示位階。",
-}[kd]
+if kd == "etf":
+    subs.append(("現在是近一年最高點" if dd_now >= 0 else f"比近一年高點低 {abs(dd_now):.1%}") +
+                f"；{when_drop}曾從高點跌 {drop:.0%}，資金不要一次用完。")
+else:
+    subs.append({"stock": "個股跌深不一定會漲回來，不給買賣建議。", "special": "反向、期貨型 ETF 不適合長期持有，不給買賣建議。",
+                 "unknown": "暫時查不到這檔是不是 ETF，先只顯示位階。"}[kd])
+
+per_label = f"{yrs:g} 年" if yrs else f"{rng[0]:%Y/%m/%d}～{rng[1]:%Y/%m/%d} "
+others = {y: zscore(close, y, today, log=is_log) for y in (0.5, 1, 3.5, 10) if y != yrs and covers(y)}
+cyc_html = "".join(
+    f'<a href="?t={quote(code)}&p={y:g}{"&a=log" if is_log else ""}" target="_self"><small>{y:g} 年</small><span class="{zcls(o)}">{sgn(o)} SD</span></a>'
+    for y, o in others.items() if o is not None)
 st.markdown(f"""
 <section class="verdict">
-  <p class="lab">{"目前建議" if kd == "etf" else "目前位階"}</p>
-  <div class="adv">{"".join(lines) or "資料不足"}</div>
-  <p class="risk">{risk}<br>{NOTE}</p>
+  <p class="lab">{per_label}{"循環" if has_adv else "五線譜"}</p>
+  <p class="t">{v_title}{v_z}</p>
+  {"".join(f"<p>{x}</p>" for x in subs)}
+  {f'<div class="cycles num"><span class="h">其他週期<br>（參考）</span>{cyc_html}</div>' if cyc_html else ''}
 </section>""", unsafe_allow_html=True)
 
 try:
@@ -602,8 +626,11 @@ if hasattr(st, "iframe"):          # 新版 Streamlit：高度自動配合內容
 else:
     components.html(chart_html, height=430)   # 舊版只能固定高度
 
-# --- 參考指標 ---
+# --- 規則清單 ---
 rows = []
+if cyc_pill:
+    rows.append(rule_row("🔁 循環", f'目前 <span class="{zcls(z_now)}">{sgn(z_now)} SD</span>', *cyc_pill,
+                         "" if cyc_pill[1] == "idle" else cyc_sub.replace("<b", "<span").replace("</b>", "</span>").rstrip("。")))
 if np.isfinite(w_now):
     wp = ("超賣", "buy") if w_now <= -80 else ("超買", "sell") if w_now >= -20 else ("中間", "idle")
     rows.append(rule_row("📉 威廉", f"{w_now:.0f}", *wp))
@@ -611,17 +638,15 @@ if np.isfinite(ub):
     edges = f'上緣 <span class="lv sell">{p2(ub)}</span>｜下緣 <span class="lv buy">{p2(lb)}</span>'
     if last > ub:
         rows.append(rule_row("🌈 樂活", "突破上緣", "突破上緣", "sell",
-                             f"漲得比平常快{f'；想賣的話，可以等跌回上緣 {p2(ub)} 以下' if kd == 'etf' else ''}<br>{edges}"))
+                             f"股價飆漲中，若要避免錯失漲幅，跌回上緣 {p2(ub)} 以下再賣出<br>{edges}"))
     elif last < lb:
         rows.append(rule_row("🌈 樂活", "跌破下緣", "跌破下緣", "buy",
-                             f"跌得比平常快，可能還會再跌<br>{edges}"))
+                             f"股價狂跌中，若要避免接刀，漲回下緣 {p2(lb)} 以上再買進<br>{edges}"))
     elif last < ma:
         rows.append(rule_row("🌈 樂活", "在通道內", "通道內", "idle",
                              f"回到中線 {p2(ma)} 之前，都還算相對低檔<br>{edges}"))
     else:
         rows.append(rule_row("🌈 樂活", "在通道內", "通道內", "idle", f"已回到中線 {p2(ma)} 之上<br>{edges}"))
-vix_s = vix_series()
-vx = None if vix_s is None else float(vix_s.iloc[-1])
 if vx is not None:
     vp = ("極度恐慌", "buy") if vx >= 40 else ("恐慌", "idle") if vx >= 30 else ("偏緊張", "idle") if vx >= 20 else ("平靜", "idle")
     rows.append(rule_row("😨 VIX", f"{vx:.1f}", *vp))
