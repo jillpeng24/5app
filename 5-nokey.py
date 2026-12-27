@@ -424,10 +424,12 @@ def advice(z, above=False, vix=None):
     """
     if z >= SELL_Z:
         return "賣點", ("偏貴，但還在漲，先不急著賣。" if above else '偏貴，<b class="hi">可以賣一部分</b>，剩下的繼續抱著。'), ("賣點", "sell")
+    if vix is not None and vix >= PANIC:                 # 極度恐慌：不管便不便宜都一樣
+        return "買點", '市場極度恐慌，<b class="lo">大力買進</b>。', ("買點", "buy") if z <= BUY_Z else ("持有", "idle")
     if z <= BUY_Z:
         return "買點", f'{"很" if z <= CHEAP_Z else "偏"}便宜，<b class="lo">可以買</b>。', ("買點", "buy")
     if vix is not None and vix >= FEAR:
-        return "買點", ('市場極度恐慌，<b class="lo">可以買</b>。' if vix >= PANIC else '市場恐慌，<b class="lo">可以買一點</b>。'), ("持有", "idle")
+        return "買點", '市場恐慌，<b class="lo">可以買一點</b>。', ("持有", "idle")
     return "持有", "繼續抱著" + ("；接近 +2，漲多了，留意。" if z >= 1.8 else "。"), ("持有", "idle")
 
 
@@ -649,7 +651,8 @@ if np.isfinite(ub):
         rows.append(rule_row("🌈 樂活", "在通道內", "通道內", "idle", f"已回到中線 {p2(ma)} 之上<br>{edges}"))
 if vx is not None:
     vp = ("極度恐慌", "buy") if vx >= 40 else ("恐慌", "idle") if vx >= 30 else ("偏緊張", "idle") if vx >= 20 else ("平靜", "idle")
-    rows.append(rule_row("😨 VIX", f"{vx:.1f}", *vp))
+    vix_tip = f"{FEAR} 以上市場恐慌，可以買一點；{PANIC} 以上極度恐慌，大力買進" if kd == "etf" and follows_vix(code) else ""
+    rows.append(rule_row("😨 VIX", f"{vx:.1f}", *vp, vix_tip))
 st.markdown(f'<ul class="rules num">{"".join(rows)}</ul><div class="foot">僅供參考，請自行判斷。</div>',
             unsafe_allow_html=True)
 
